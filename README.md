@@ -1,6 +1,7 @@
 # MEB-E8-KV
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950594.svg)](https://doi.org/10.5281/zenodo.24950594)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-sm__75%20%7C%20sm__80%20%7C%20sm__89%20%7C%20sm__90-76B900.svg)](meb_e8_kv/csrc/meb_e8_kv.cu)
 
@@ -192,8 +193,9 @@ Technical manuscript: [`paper/meb_e8_kv.pdf`](paper/meb_e8_kv.pdf), [`paper/meb_
   title  = {MEB-E8-KV: Data-Free E8 Lattice Quantization with Certified Minimum Enclosing Ball Pruning for Long-Context KV Caches},
   author = {Albert (AlbertCodex)},
   year   = {2026},
-  url    = {https://github.com/AlbertCodex/meb-e8-kv},
-  note   = {ORCID: 0009-0003-9197-5128}
+  doi    = {10.5281/zenodo.24950594},
+  url    = {https://doi.org/10.5281/zenodo.24950594},
+  note   = {ORCID: 0009-0003-9197-5128; code: https://github.com/AlbertCodex/meb-e8-kv}
 }
 ```
 

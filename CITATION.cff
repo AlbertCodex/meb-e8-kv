@@ -14,6 +14,7 @@ authors:
     orcid: "https://orcid.org/0009-0003-9197-5128"
 version: "1.0.0"
 date-released: "2026-12-07"
+doi: "10.5281/zenodo.24950594"
 repository-code: "https://github.com/AlbertCodex/meb-e8-kv"
 license: Apache-2.0
 keywords:
@@ -32,5 +33,6 @@ preferred-citation:
       alias: "AlbertCodex"
       orcid: "https://orcid.org/0009-0003-9197-5128"
   year: 2026
-  url: "https://github.com/AlbertCodex/meb-e8-kv"
+  doi: "10.5281/zenodo.24950594"
+  url: "https://doi.org/10.5281/zenodo.24950594"
   notes: "Preprint manuscript included at paper/meb_e8_kv.pdf, paper/meb_e8_kv.tex, and paper/meb_e8_kv.md."
