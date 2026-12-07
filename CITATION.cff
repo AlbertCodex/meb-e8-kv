@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use MEB-E8-KV in your research or software, please cite it using the metadata below."
+type: software
+title: "MEB-E8-KV: Data-Free E8 Lattice Quantization with Certified Minimum Enclosing Ball Pruning for Long-Context KV Caches"
+abstract: >-
+  Data-free full-rank KV-cache compression combining two-stage orthogonal
+  Rademacher-FWHT rotation, per-128-token block-mean centering, O(8)
+  Conway-Sloane 8D E8 lattice quantization, zero-bit unbiased radial key
+  scaling, and certified Badoiu-Clarkson Minimum Enclosing Ball (MEB) block
+  skipping with deterministic L1 softmax error bounds.
+authors:
+  - given-names: "Albert"
+    alias: "AlbertCodex"
+    orcid: "https://orcid.org/0009-0003-9197-5128"
+version: "1.0.0"
+date-released: "2026-12-07"
+repository-code: "https://github.com/AlbertCodex/meb-e8-kv"
+license: Apache-2.0
+keywords:
+  - kv-cache
+  - quantization
+  - e8-lattice
+  - llm-inference
+  - long-context
+  - minimum-enclosing-ball
+  - cuda
+preferred-citation:
+  type: article
+  title: "MEB-E8-KV: Data-Free E8 Lattice Quantization with Certified Minimum Enclosing Ball Pruning for Long-Context KV Caches"
+  authors:
+    - given-names: "Albert"
+      alias: "AlbertCodex"
+      orcid: "https://orcid.org/0009-0003-9197-5128"
+  year: 2026
+  url: "https://github.com/AlbertCodex/meb-e8-kv"
+  notes: "Preprint manuscript included at paper/meb_e8_kv.pdf, paper/meb_e8_kv.tex, and paper/meb_e8_kv.md."
