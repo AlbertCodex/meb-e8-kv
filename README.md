@@ -103,6 +103,20 @@ Key dense 28-layer findings:
 
 ![Cross-Architecture Dense 28-Layer Fidelity on Real Qwen2.5-7B-Instruct](assets/meb_e8_dense28l_qwen25.png)
 
+### Live 28-Layer End-to-End Autoregressive Decode Parity (`Qwen/Qwen2.5-7B-Instruct`)
+
+To verify multi-step error propagation across all 28 layers during actual autoregressive decoding (not just single-layer attention SQNR), we compressed the entire prompt KV cache across all `28/28` layers and ran `48`-step greedy decoding across 4 real prompts (Python DP coding, modular arithmetic, systems QA, Russian engineering) against exact FP16 on Tesla T4:
+
+| Codec (100% Data-Free) | All-In `b/elem` | Teacher-Forced Top-1 vs FP16 | Mean Free-Running Exact Prefix | Mean Full-Vocab Logit Cosine |
+| --- | ---: | ---: | ---: | ---: |
+| `TurboQuant-4bit` (all 28L, uncentered) | 4.25 | 0.5% | 0.0 / 47 | 0.17958 |
+| `TurboQuant-3bit` (all 28L, uncentered) | 3.25 | 4.3% | 0.0 / 47 | 0.26167 |
+| `TurboQuant-4bit + FP16 L00` (`L00` spared) | 4.67 | 92.5% | 18.5 / 47 | 0.89685 |
+| **`MEB-E8-2.0b-Sym`** (all 28L compressed) | **2.14** | **93.1%** | **19.5 / 47** | **0.97984** |
+| **`MEB-E8-3.0b`** (all 28L compressed) | **3.14** | **97.3%** | **24.0 / 47** | **0.99636** |
+
+Without centering, `TurboQuant-4bit` collapses end-to-end because layer `L00` (`-5.65 dB`) corrupts the residual stream; sparing `L00` in FP16 (`4.67 b/elem`) restores `TurboQuant-4bit` to `92.5%` Top-1 agreement. Even against that `FP16-L00`-protected `TurboQuant-4bit` baseline, `MEB-E8-2.0b-Sym` compresses all 28 layers at `2.18x` lower bitrate (`2.14 b/elem`) and still wins on Top-1 agreement (`93.1%` vs `92.5%`), exact free-running prefix (`19.5` vs `18.5` tokens), and full-vocab logit cosine (`0.97984` vs `0.89685`), while `MEB-E8-3.0b` (`3.14 b/elem`, smaller than `TQ3`) reaches `97.3%` Top-1 agreement and `0.99636` logit cosine.
+
 ## Real-Silicon Tesla T4 (`sm_75`) Tensor-Core CUDA Latency (`256K / 512K / 1M`)
 
 **Measurement scope (c):** Standalone compiled `sm_75` Tensor-Core kernels ([`meb_e8_kv/csrc/meb_e8_kv.cu`](meb_e8_kv/csrc/meb_e8_kv.cu), `mma.sync.aligned.m16n8k8` with Ozaki FP16-split FP32 precision, `<= 32 KB` SMEM per CTA, zero PyTorch C++ headers, CUDA-Graph safe, `13.04s` `nvcc` compile) benchmarked on Tesla T4 (`14.56 GiB`, measured `240.72 GB/s` GDDR6 copy roofline) for 10-layer `Qwen4-35B-A3B` geometry (`H_q=16`, `H_kv=2`, `D=256`, `B=1`):
@@ -135,7 +149,7 @@ To separate kernel speed from workload sparsity, we also timed full Stage-1 + St
 - **Short contexts (`<= 4K` tokens):** Stage-1 MEB gating adds fixed launch overhead when block counts are small (`1K` decode: `1.395 ms` dense E8 vs `0.500 ms` TQ4). The CUDA runner automatically bypasses Stage-1 for `<= 2K` contexts, and MEB skipping is intended for long contexts (`>= 32K`).
 - **`0%`-skip dense Voronoi ALU cost on `sm_75`:** On Turing (`sm_75`), 8D E8 Voronoi lattice decoding carries higher ALU cost per byte than scalar Lloyd-Max LUT lookups. At `0%` block skip (`1M` tokens), `MEB-E8-2.0b` dense runs in `150.885 ms` (`19 GB/s`) versus `TQ4` dense `117.484 ms` (`49 GB/s`), even though its HBM footprint is `2x` smaller (`2.68 GiB` vs `5.31 GiB`). Speedup over `TQ4` relies on MEB pruning (`3.23x` at `80%` skip, `5.93x` at `90%`, `10.15x` at `95%`, `20.23x` at `98.4%`); diffuse heads automatically fall back to exact dense decoding (`||p_meb - p_dense||_1 = 0`).
 - **Sub-`1.25 b/elem` QJL crossover:** Below `1.25 b/elem`, E8 vector SQNR crosses below `4.4 dB`, where 1-bit QJL residual debiasing becomes preferable to zero-bit unbiased radial key scaling.
-- **Long-context real-prompt MEB skip and multi-step decode:** Real-model activation fidelity above covers both 10 hybrid full-attention layers (`Qwen4-35B-A3B`, `D=256`) and all 28 dense layers (`Qwen/Qwen2.5-7B-Instruct`, `D=128`) at `S=2048`. At `256K` and `1M`, CUDA decode latencies are measured on topical needle sequences and controlled `0% / 80% / 90% / 95%` skip sweeps. An initial real-prompt `S=8192` probe on `Qwen2.5-7B-Instruct` `L00` (`eps_l1=1e-4`, no synthetic needle) confirmed certified automatic dense fallback (`0.00%` skip, `0.00e+00` L1 error, `7.50 dB` SQNR) on diffuse early-layer attention; end-to-end long-context real-prompt MEB skip distributions across deeper layers and multi-step autoregressive decode benchmarks are being measured separately.
+- **Real-prompt full-RoPE 128-token MEB sparsity:** At `256K` and `1M`, CUDA decode speedups (`11.33x` to `20.23x`) require MEB block skipping (`80%` to `98.4%`), as measured on topical needle workloads and controlled `0% / 80% / 90% / 95%` skip sweeps. When we ran a separate non-needle real-prompt probe at `S = 8,192 / 16,384 / 32,768` across 8 spread layers (`L00..L27`) of full-RoPE `Qwen2.5-7B-Instruct` (`D=128`) using 128-token blocks, high-frequency RoPE rotation across 128 consecutive positions inflated the within-block Euclidean MEB radius `r_b` enough that Theorem 1 safely triggered `0.0%` skip automatic dense fallback across all tested thresholds (`eps = 1e-4, 1e-3, 1e-2`, worst `||p_meb - p_dense||_1 = 3.95e-16`, zero silent pruning error). Smaller block sizes (`L_b = 16` to `32` tokens) or RoPE-decoupled MEB bounds are therefore required to unlock high MEB pruning rates on full-RoPE dense models, while the `1.35x` to `2.59x` KV VRAM reduction and rate-distortion gains hold unconditionally on every architecture and context length.
 
 ## Method Overview
 
