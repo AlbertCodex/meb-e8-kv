@@ -1,14 +1,22 @@
 # MEB-E8-KV
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AlbertCodex/meb-e8-kv/blob/main/examples/demo_colab_t4.ipynb)
+[![CI](https://github.com/AlbertCodex/meb-e8-kv/actions/workflows/ci.yml/badge.svg)](https://github.com/AlbertCodex/meb-e8-kv/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950594.svg)](https://doi.org/10.5281/zenodo.24950594)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-sm__75%20%7C%20sm__80%20%7C%20sm__89%20%7C%20sm__90-76B900.svg)](meb_e8_kv/csrc/meb_e8_kv.cu)
 
-Data-free KV-cache compression combining 2-stage orthogonal Rademacher-FWHT rotation, `O(8)` Conway-Sloane 8D `E8` lattice quantization, zero-bit unbiased radial key scaling (`alpha_K = ||dk||^2 / <dk, q_E8>`), and a **v1.1 Dual-Mode MEB block gate** over a single shared `400 B` header: Mode-A certified 8-step Badoiu-Clarkson MEB pruning (`||p_meb - p_dense||_1 <= 1e-4`) plus Mode-B zero-extra-byte budgeted Top-K `MEB-Mean` (`score = q . mu_K`, sink block `0` and tail pinned, GQA-aligned).
+**Data-free 8D `E8` lattice KV-cache compression + dual-mode Minimum Enclosing Ball (MEB) block pruning (`sm_75`–`sm_90` CUDA + drop-in HuggingFace `Cache`).**
 
-Works as a drop-in KV cache for Dense, MoE, GQA, and MLA models at any weight precision (`1.4-bit` to `4-bit` to `BF16`) with zero offline calibration and zero low-rank truncation.
+| Headline Result (Real Silicon, `1x Tesla T4`) | Value | Context |
+| --- | --- | --- |
+| **1M-Context KV Footprint** | **`2.68 GiB`** (`2.05 GiB` @ `1.5b`) | `Qwen4-35B-A3B` 10L GQA-8x (`2.0b-Sym`, vs `5.31 GiB` TQ4 / `20.0 GiB` BF16) |
+| **1M-Context CUDA Decode Speedup** | **`15.39x`** (`Mode-A`) / **`8.62x`** (`Mode-B 95%`) | `5.35 ms` / `9.55 ms` vs `82.30 ms` `TurboQuant-4bit` Dense |
+| **Live 28-Layer Generation Fidelity** | **`97.3%` Top-1** (`3.0b`) / **`93.1%`** (`2.0b-Sym`) | All `28/28` layers compressed on `Qwen2.5-7B-Instruct`, zero calibration |
+| **v1.1 Dual-Mode Header Overhead** | **`0` extra bytes** (`400 B` shared header) | Mode-A certified MEB (`L1 <= 1e-4`) + Mode-B budgeted `MEB-Mean` Top-K |
+
+Combines 2-stage orthogonal Rademacher-FWHT rotation, `O(8)` Conway-Sloane 8D `E8` lattice quantization, zero-bit unbiased radial key scaling (`alpha_K = ||dk||^2 / <dk, q_E8>`), and a **v1.1 Dual-Mode MEB block gate** (Mode-A certified 8-step Badoiu-Clarkson pruning + Mode-B zero-extra-byte GQA-aligned Top-K `MEB-Mean` with sink block `0` and tail pinned). Works for Dense, MoE, GQA, and MLA models at any weight precision (`1.4-bit` to `BF16`) with zero offline calibration and zero low-rank truncation.
 
 ![MEB-E8-KV Rate-Distortion and Softmax Fidelity on Real Qwen4-35B-A3B](assets/meb_e8_pareto_real_qwen4.png)
 
