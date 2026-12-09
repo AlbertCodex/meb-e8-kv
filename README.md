@@ -1,7 +1,7 @@
 # MEB-E8-KV
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AlbertCodex/meb-e8-kv/blob/main/examples/demo_colab_t4.ipynb)
-[![CI](https://github.com/AlbertCodex/meb-e8-kv/actions/workflows/ci.yml/badge.svg)](https://github.com/AlbertCodex/meb-e8-kv/actions/workflows/ci.yml)
+[![Paper](https://img.shields.io/badge/Paper-PDF-B31B1B.svg)](paper/meb_e8_kv.pdf)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950594.svg)](https://doi.org/10.5281/zenodo.24950594)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
