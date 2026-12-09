@@ -1,11 +1,12 @@
 # MEB-E8-KV
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AlbertCodex/meb-e8-kv/blob/main/examples/demo_colab_t4.ipynb)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950594.svg)](https://doi.org/10.5281/zenodo.24950594)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-sm__75%20%7C%20sm__80%20%7C%20sm__89%20%7C%20sm__90-76B900.svg)](meb_e8_kv/csrc/meb_e8_kv.cu)
 
-Data-free KV-cache compression combining 2-stage orthogonal Rademacher-FWHT rotation, `O(8)` Conway-Sloane 8D `E8` lattice quantization, zero-bit unbiased radial key scaling (`alpha_K = ||dk||^2 / <dk, q_E8>`), and certified 8-step Badoiu-Clarkson Minimum Enclosing Ball (MEB) block skipping (`||p_meb - p_dense||_1 <= 1e-4`).
+Data-free KV-cache compression combining 2-stage orthogonal Rademacher-FWHT rotation, `O(8)` Conway-Sloane 8D `E8` lattice quantization, zero-bit unbiased radial key scaling (`alpha_K = ||dk||^2 / <dk, q_E8>`), and a **v1.1 Dual-Mode MEB block gate** over a single shared `400 B` header: Mode-A certified 8-step Badoiu-Clarkson MEB pruning (`||p_meb - p_dense||_1 <= 1e-4`) plus Mode-B zero-extra-byte budgeted Top-K `MEB-Mean` (`score = q . mu_K`, sink block `0` and tail pinned, GQA-aligned).
 
 Works as a drop-in KV cache for Dense, MoE, GQA, and MLA models at any weight precision (`1.4-bit` to `4-bit` to `BF16`) with zero offline calibration and zero low-rank truncation.
 
@@ -15,16 +16,14 @@ Works as a drop-in KV cache for Dense, MoE, GQA, and MLA models at any weight pr
 
 ## Quickstart
 
-Install pure NumPy (CPU codec, tests, HuggingFace cache, and CPU benchmark):
+Try it live on a free Tesla T4 in ~2 minutes using [examples/demo_colab_t4.ipynb](examples/demo_colab_t4.ipynb) (Open in Colab badge above), or install directly from GitHub:
 
 ```bash
+# PyTorch + HuggingFace transformers + automatic CUDA JIT (sm_75..sm_90)
+pip install "git+https://github.com/AlbertCodex/meb-e8-kv.git#egg=meb-e8-kv[torch]"
+
+# Or editable local install (CPU-only NumPy codec, tests, and benchmarks)
 pip install -e .
-```
-
-Install with PyTorch and HuggingFace `transformers` (adds automatic CUDA JIT dispatch):
-
-```bash
-pip install -e ".[torch]"
 ```
 
 ### 1. Minimal Two-Function API (`compress` + `attention_decode`)
@@ -40,8 +39,11 @@ v = np.random.randn(2, 2048, 256).astype(np.float32)
 q = np.random.randn(16, 256).astype(np.float32)
 
 cache = compress(k, v, bits=2.0, symmetric=True)
+# Mode A: Certified MEB pruning (||p_meb - p_dense||_1 <= 1e-4)
 out, stats = attention_decode(q, cache, eps_l1=1e-4)
-print(out.shape, stats)
+# Mode B (v1.1): Zero-extra-byte budgeted Top-K MEB-Mean (80% skip, GQA-aligned)
+out_topk, stats_topk = attention_decode(q, cache, gate_mode="meb_mean_topk", topk_keep_frac=0.20)
+print(out.shape, stats, stats_topk)
 ```
 
 ### 2. Drop-in HuggingFace `transformers` Cache
@@ -118,6 +120,26 @@ To verify multi-step error propagation across all 28 layers during actual autore
 
 Without centering, `TurboQuant-4bit` collapses end-to-end because layer `L00` (`-5.65 dB`) corrupts the residual stream; sparing `L00` in FP16 (`4.67 b/elem`) restores `TurboQuant-4bit` to `92.5%` Top-1 agreement. Even against that `FP16-L00`-protected `TurboQuant-4bit` baseline, `MEB-E8-2.0b-Sym` compresses all 28 layers at `2.18x` lower bitrate (`2.14 b/elem`) and still wins on Top-1 agreement (`93.1%` vs `92.5%`), exact free-running prefix (`19.5` vs `18.5` tokens), and full-vocab logit cosine (`0.97984` vs `0.89685`), while `MEB-E8-3.0b` (`3.14 b/elem`, smaller than `TQ3`) reaches `97.3%` Top-1 agreement and `0.99636` logit cosine.
 
+### v1.1 Dual-Mode Gate (`S=16,384` Live 28-Layer `Qwen/Qwen2.5-7B-Instruct`)
+
+On full-RoPE dense models at `S=16,384`, deterministic worst-case block bounds (including 8/16-band RoPE frequency-split balls, `L_b=16` sub-blocks, and `+0.5078 b/elem` Quest-style coordinate boxes) incur an `O(sqrt(d))` logit gap (`19.6` to `33.3`) and safely fall back to exact dense execution under Mode A (`0.0%` skip, worst `L1 <= 4.00e-9`). **v1.1 Mode-B (`MEB-Mean`)** reuses the exact same `400 B` v1.0 header (`0 B` extra; half the header traffic of Quest's two-vector min/max box) to rank unpinned blocks by `score = q . mu_K` with sink block `0`, tail block `N_blk - 1`, and sliding tail tokens pinned:
+
+| Live 28-Layer `S=16,384` Config (`Qwen2.5-7B-Instruct`, 28/28L) | Header Cost | Actual Skip % | Mean Top-1 vs FP16 | Mean Prefix (/20) | 50%-Depth Fact Kept (5L Probe) | 16K Needles |
+| --- | :---: | ---: | ---: | ---: | ---: | :---: |
+| `MEB-E8-3.0b` (3.14b) Dense 0% | `400 B` | 0.0% | 56.7% | 9.0 | 100.0% | 2/3 |
+| **`MEB-E8-3.0b + MEB-Mean 80%`** | **`400 B` (0B extra)** | 79.7% | **76.7%** (`+18.4`) | **15.3** (`20/20` fact & sum) | **74.4%** | **2/3** |
+| `MEB-E8-3.0b + Quest Box 80%` | `2x` header | 79.7% | 58.3% | 9.3 (`11/20` fact & sum) | 73.4% | 2/3 |
+| `MEB-E8-3.0b + MEB-Mean 90%` | `400 B` (0B extra) | 89.8% | 45.0% | 9.0 (`20/20` fact) | **68.8%** | 2/3 |
+| `MEB-E8-3.0b + Quest Box 90%` | `2x` header | 89.8% | **73.3%** | **12.3** (`20/20` fact) | 63.6% | 2/3 |
+| **`MEB-E8-3.0b + MEB-Mean 95%`** | **`400 B` (0B extra)** | 95.3% | **48.3%** (`+15.0`) | **9.7** (`20/20` fact) | **60.2%** (`+9.3`) | **2/3** |
+| `MEB-E8-3.0b + Quest Box 95%` | `2x` header | 95.3% | 33.3% | 6.7 (`11/20` fact) | 50.9% | 2/3 |
+| `MEB-E8-2.0b-Sym + MEB-Mean 80%` (2.14b) | `400 B` (0B extra) | 79.7% | **55.0%** | **11.0** (`20/20` sum) | - | 2/3 |
+
+- **Use Mode A (`gate_mode="certified"`, `eps_l1=1e-4`):** Partial-RoPE / NoPE / MLA caches and strict error-certificate workloads (`98.4%` to `99.96%` skip on topical/needle workloads, `100.0%` recall, automatic exact dense fallback on diffuse heads).
+- **Use Mode B (`gate_mode="meb_mean_topk"`, `topk_keep_frac=0.20`, `gqa_aligned=True`):** Full-RoPE dense models (`Qwen2.5`, `Llama-3`) at long contexts (`>= 16K`), achieving `76.7%` live 28L 16K Top-1 agreement at `80%` skip (`0 B` extra metadata, half the header size of Quest, paired with `3.23x` to `10.15x` sparse CUDA speedup at `80%` to `95%` skip).
+
+![MEB-E8-KV v1.1 16K Attention SQNR, Fact Retention, and Live 28-Layer End-to-End Generation vs Quest Box](assets/meb_e8_v11_16k_e2e_vs_quest.png)
+
 ## Real-Silicon Tesla T4 (`sm_75`) Tensor-Core CUDA Latency (`256K / 512K / 1M`)
 
 **Measurement scope (c):** Standalone compiled `sm_75` Tensor-Core kernels ([`meb_e8_kv/csrc/meb_e8_kv.cu`](meb_e8_kv/csrc/meb_e8_kv.cu), `mma.sync.aligned.m16n8k8` with Ozaki FP16-split FP32 precision, `<= 32 KB` SMEM per CTA, zero PyTorch C++ headers, CUDA-Graph safe, `13.04s` `nvcc` compile) benchmarked on Tesla T4 (`14.56 GiB`, measured `240.72 GB/s` GDDR6 copy roofline) for 10-layer `Qwen4-35B-A3B` geometry (`H_q=16`, `H_kv=2`, `D=256`, `B=1`):
@@ -150,14 +172,14 @@ To separate kernel speed from workload sparsity, we also timed full Stage-1 + St
 - **Short contexts (`<= 4K` tokens):** Stage-1 MEB gating adds fixed launch overhead when block counts are small (`1K` decode: `1.395 ms` dense E8 vs `0.500 ms` TQ4). The CUDA runner automatically bypasses Stage-1 for `<= 2K` contexts, and MEB skipping is intended for long contexts (`>= 32K`).
 - **`0%`-skip dense Voronoi ALU cost on `sm_75`:** On Turing (`sm_75`), 8D E8 Voronoi lattice decoding carries higher ALU cost per byte than scalar Lloyd-Max LUT lookups. At `0%` block skip (`1M` tokens), `MEB-E8-2.0b` dense runs in `150.885 ms` (`19 GB/s`) versus `TQ4` dense `117.484 ms` (`49 GB/s`), even though its HBM footprint is `2x` smaller (`2.68 GiB` vs `5.31 GiB`). Speedup over `TQ4` relies on MEB pruning (`3.23x` at `80%` skip, `5.93x` at `90%`, `10.15x` at `95%`, `20.23x` at `98.4%`); diffuse heads automatically fall back to exact dense decoding (`||p_meb - p_dense||_1 = 0`).
 - **Sub-`1.25 b/elem` QJL crossover:** Below `1.25 b/elem`, E8 vector SQNR crosses below `4.4 dB`, where 1-bit QJL residual debiasing becomes preferable to zero-bit unbiased radial key scaling.
-- **Real-prompt full-RoPE 128-token MEB sparsity:** At `256K` and `1M`, CUDA decode speedups (`11.33x` to `20.23x`) require MEB block skipping (`80%` to `98.4%`), as measured on topical needle workloads and controlled `0% / 80% / 90% / 95%` skip sweeps. When we ran a separate non-needle real-prompt probe at `S = 8,192 / 16,384 / 32,768` across 8 spread layers (`L00..L27`) of full-RoPE `Qwen2.5-7B-Instruct` (`D=128`) using 128-token blocks, high-frequency RoPE rotation across 128 consecutive positions inflated the within-block Euclidean MEB radius `r_b` enough that Theorem 1 safely triggered `0.0%` skip automatic dense fallback across all tested thresholds (`eps = 1e-4, 1e-3, 1e-2`, worst `||p_meb - p_dense||_1 = 3.95e-16`, zero silent pruning error). Smaller block sizes (`L_b = 16` to `32` tokens) or RoPE-decoupled MEB bounds are therefore required to unlock high MEB pruning rates on full-RoPE dense models, while the `1.35x` to `2.59x` KV VRAM reduction and rate-distortion gains hold unconditionally on every architecture and context length.
+- **Real-prompt full-RoPE deterministic bounds vs. Mode-B Top-K:** At `256K` and `1M`, Mode-A certified CUDA decode speedups (`11.33x` to `20.23x`) require high MEB block skip (`80%` to `98.4%`), as measured on topical needle workloads and controlled `0% / 80% / 90% / 95%` skip sweeps. On non-needle full-RoPE `Qwen2.5-7B-Instruct` (`D=128`) at `S=16,384`, empirical ablation shows that deterministic worst-case bounds (including 8/16-band frequency splits, `L_b=16` sub-blocks, and `+0.5078 b/elem` Quest-style coordinate boxes) retain an irreducible `O(sqrt(d))` logit gap (`19.6` to `33.3`) and safely fall back to exact dense execution under Mode A (`0.0%` skip, worst `L1 <= 4.00e-9`). For full-RoPE dense long contexts, v1.1 provides **Mode-B `MEB-Mean` Top-K** (`gate_mode="meb_mean_topk"`, `0 B` extra header), which trades Theorem 1's deterministic `L1` certificate for controlled `80%` to `95%` skipping (`76.7%` live 28L 16K Top-1 at `80%` skip vs `58.3%` for Quest Box), while the `1.35x` to `2.59x` KV VRAM reduction and rate-distortion gains hold unconditionally on every architecture and context length.
 
 ## Method Overview
 
 1. **Zero-byte 2-stage orthogonal Rademacher-FWHT rotation:** spreads outlier channels into near-isotropic coordinates in `O(d log d)` with exact inner-product invariance (`<R q, R k> = <q, k>`).
 2. **Data-free 128-token block-mean centering:** subtracts per-block INT8 means (`mu_K`, `mu_V`) at block commit with zero offline calibration (`0.0315 b/elem` per tensor).
 3. **`O(8)` Conway-Sloane `E8` lattice + zero-bit unbiased key scaling:** quantizes 8D sub-vectors to `E8` (`G(E8) = 0.071682`) and applies `alpha_K = ||dk||^2 / <dk, q_E8>` to remove softmax temperature shrinkage without a 1-bit QJL residual stream.
-4. **Certified Badoiu-Clarkson MEB block gate:** computes an 8-step core-set center (`mu_K + INT4 delta_bc`) and IEEE round-up full/split radii per 128-token block, pruning distant blocks while certifying `||p_meb - p_dense||_1 <= 1e-4`.
+4. **v1.1 Dual-Mode MEB block gate:** Mode A computes an 8-step Badoiu-Clarkson core-set center (`mu_K + INT4 delta_bc`) and IEEE round-up full/split radii per 128-token block, certifying `||p_meb - p_dense||_1 <= 1e-4` with automatic exact dense fallback. Mode B (`MEB-Mean` Top-K) reuses the exact same `400 B` header (`0 B` extra) to rank unpinned blocks by `q . mu_K` with sink block `0` and tail pinned for full-RoPE dense long contexts.
 
 ## Tier Selection Guide
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meb-e8-kv"
-version = "0.1.0"
+version = "1.1.0"
 description = "Data-free 8D E8 lattice KV-cache quantization with zero-bit unbiased radial key scaling and certified Badoiu-Clarkson MEB block skipping."
 readme = "README.md"
 license = { text = "Apache-2.0" }

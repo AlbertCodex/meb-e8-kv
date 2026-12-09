@@ -10,11 +10,13 @@ from .codec import (
     certified_meb_attention,
     decode_kv_block,
     encode_kv_block,
+    meb_mean_topk_attention,
+    select_meb_mean_topk_blocks,
 )
 from .cuda_backend import MEBE8CudaRunner, detect_cuda_arch
 from .hf_cache import MEBE8DynamicCache
 
-__version__ = "0.1.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -30,4 +32,6 @@ __all__ = [
     "encode_kv_block",
     "decode_kv_block",
     "certified_meb_attention",
+    "meb_mean_topk_attention",
+    "select_meb_mean_topk_blocks",
 ]

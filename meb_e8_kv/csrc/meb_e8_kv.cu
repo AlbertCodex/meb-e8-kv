@@ -1,4 +1,4 @@
-// MEB-E8-KV — Roofline-Saturating Dual-Arch `sm_75`/`sm_89` CUDA Kernels for `MEB-E8-KV` vs `TurboQuant-3b/4b`
+// MEB-E8-KV: Roofline-Saturating Dual-Arch `sm_75`/`sm_89` CUDA Kernels for `MEB-E8-KV` vs `TurboQuant-3b/4b`
 //
 // Target Architecture: Dual-Arch sm_75 (Tesla T4, 40 SMs, 64 KB SMEM + 32 KB L1, 65 TFLOPS FP16 TC)
 //                    + sm_80/sm_89 (NVIDIA L4 / RTX 4060 / 4090, 100 KB SMEM)
@@ -1408,7 +1408,7 @@ __global__ __launch_bounds__(128, 2) void v155_meb_e8_stage23_decode_k(
     const int v8_u4             = 2 * v_bits;  // ( 8 * v_bits) / 4 uint4s (<= 60 for all v_bits <= 30!)
 
     // -------------------------------------------------------------------------
-    // MAIN SPARSE BLOCK LOOP — ZERO __syncthreads() ACROSS ALL ACTIVE BLOCKS!!
+    // MAIN SPARSE BLOCK LOOP: ZERO __syncthreads() ACROSS ALL ACTIVE BLOCKS
     // All 4 warps split the 8 tiles of 16 tokens per block -> 100% warp utilization even with 1 block!
     // -------------------------------------------------------------------------
     for (int bi = bi_start; bi < bi_end; ++bi) {
@@ -2134,7 +2134,7 @@ __global__ __launch_bounds__(128, 2) void v155_tq_ref_dense_decode_k(
     float (*p_mat)[9]         = sm.scratch.p_mat[warp];
 
     // -------------------------------------------------------------------------
-    // MAIN DENSE STREAMING TILE LOOP — 4 WARPS INDEPENDENT, ZERO __syncthreads()!!
+    // MAIN DENSE STREAMING TILE LOOP: 4 WARPS INDEPENDENT, ZERO __syncthreads()
     // Each warp streams 16 contiguous tokens/iter via 100% coalesced ld.global.cs.v4.u32!
     // -------------------------------------------------------------------------
     for (int ti = ti_start + warp; ti < ti_end; ti += 4) {

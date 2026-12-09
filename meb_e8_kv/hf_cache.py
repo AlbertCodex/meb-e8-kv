@@ -95,6 +95,10 @@ class MEBE8DynamicCache(_HFCacheBase):
         symmetric: bool = False,
         block_size: int = DEFAULT_BLOCK_SIZE,
         eps_l1_target: float = 1e-4,
+        gate_mode: str = "certified",
+        topk_keep_frac: float = 0.20,
+        topk_blocks: Optional[int] = None,
+        gqa_aligned: bool = True,
         k_scale_mode: str = "unbiased",
         use_block_mean: bool = True,
         seed: int = 155,
@@ -111,6 +115,10 @@ class MEBE8DynamicCache(_HFCacheBase):
         self.symmetric = bool(symmetric)
         self.block_size = int(block_size)
         self.eps_l1_target = float(eps_l1_target)
+        self.gate_mode = str(gate_mode)
+        self.topk_keep_frac = float(topk_keep_frac)
+        self.topk_blocks = None if topk_blocks is None else int(topk_blocks)
+        self.gqa_aligned = bool(gqa_aligned)
         self.k_scale_mode = str(k_scale_mode)
         self.use_block_mean = bool(use_block_mean)
         self.seed = int(seed)
@@ -126,6 +134,10 @@ class MEBE8DynamicCache(_HFCacheBase):
             k_scale_mode=self.k_scale_mode,
             use_block_mean=self.use_block_mean,
             eps_l1_target=self.eps_l1_target,
+            gate_mode=self.gate_mode,
+            topk_keep_frac=self.topk_keep_frac,
+            topk_blocks=self.topk_blocks,
+            gqa_aligned=self.gqa_aligned,
             seed=self.seed + int(layer_idx) * 97,
         )
         return MEBE8KVCache(config=cfg)
@@ -200,10 +212,14 @@ class MEBE8DynamicCache(_HFCacheBase):
         *,
         gate: Optional[Any] = None,
         use_meb_gate: bool = True,
+        gate_mode: Optional[str] = None,
         eps_l1_target: Optional[float] = None,
+        topk_keep_frac: Optional[float] = None,
+        topk_blocks: Optional[int] = None,
+        gqa_aligned: Optional[bool] = None,
         sm_scale: Optional[float] = None,
     ) -> Tuple[Any, Dict[str, float]]:
-        """Run certified MEB-sparse attention directly over compressed blocks + tail without full materialization.
+        """Run Dual-Mode MEB-sparse attention directly over compressed blocks + tail without full materialization.
 
         Accepts `query_states` of shape `[B, H_q, 1, D]` or `[B, H_q, D]` and returns
         `(attn_out, meta)` matching the caller's shape, type, dtype, and device.
@@ -234,7 +250,11 @@ class MEBE8DynamicCache(_HFCacheBase):
                 q_3d[b],
                 gate=None if g_3d is None else g_3d[b],
                 use_meb_gate=use_meb_gate,
+                gate_mode=gate_mode,
                 eps_l1_target=eps_l1_target,
+                topk_keep_frac=topk_keep_frac,
+                topk_blocks=topk_blocks,
+                gqa_aligned=gqa_aligned,
                 sm_scale=sm_scale,
             )
             outs.append(o_b)

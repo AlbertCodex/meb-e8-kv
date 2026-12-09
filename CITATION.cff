@@ -12,8 +12,8 @@ authors:
   - given-names: "Albert"
     alias: "AlbertCodex"
     orcid: "https://orcid.org/0009-0003-9197-5128"
-version: "1.0.0"
-date-released: "2026-12-07"
+version: "1.1.0"
+date-released: "2026-12-08"
 doi: "10.5281/zenodo.24950594"
 repository-code: "https://github.com/AlbertCodex/meb-e8-kv"
 license: Apache-2.0

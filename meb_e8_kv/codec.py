@@ -610,6 +610,10 @@ class MEBE8Config:
     use_block_mean: bool = True
     eps_l1_target: float = 1e-4
     dense_fallback_frac: float = 0.85
+    gate_mode: str = "certified"
+    topk_keep_frac: float = 0.20
+    topk_blocks: Optional[int] = None
+    gqa_aligned: bool = True
     seed: int = 155
     use_torch_gpu: bool = False
 
@@ -620,6 +624,12 @@ class MEBE8Config:
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.k_scale_mode not in ("unbiased", "norm", "mmse"):
             raise ValueError(f"Unsupported k_scale_mode={self.k_scale_mode!r}")
+        if self.gate_mode not in ("certified", "meb_mean_topk"):
+            raise ValueError(f"Unsupported gate_mode={self.gate_mode!r}; expected 'certified' or 'meb_mean_topk'")
+        if not (0.0 < float(self.topk_keep_frac) <= 1.0):
+            raise ValueError(f"topk_keep_frac must be in (0, 1], got {self.topk_keep_frac}")
+        if self.topk_blocks is not None and int(self.topk_blocks) <= 0:
+            raise ValueError(f"topk_blocks must be positive, got {self.topk_blocks}")
 
     @classmethod
     def from_tier(cls, tier: str, **overrides: Any) -> "MEBE8Config":
@@ -705,8 +715,108 @@ class MEBE8Config:
 
 
 # =============================================================================
-# 4. MEBE8Codec — DATA-FREE FULL-RANK E8 + CERTIFIED MEB ENGINE
+# 4. MEBE8Codec: DATA-FREE FULL-RANK E8 + DUAL-MODE MEB ENGINE
 # =============================================================================
+
+def select_meb_mean_topk_blocks(
+    q_rot: np.ndarray,
+    mu_k_rot: np.ndarray,
+    *,
+    keep_frac: float = 0.20,
+    topk_blocks: Optional[int] = None,
+    gqa_aligned: bool = True,
+    pin_sink: bool = True,
+    pin_tail: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Mode-B zero-extra-byte budgeted Top-K block selector using existing block means `mu_K`.
+
+    Ranks unpinned blocks by `score = <q_rot, mu_K>` (reusing the exact v1.0 400 B header
+    with zero additional metadata bytes) while unconditionally pinning sink block `0` and
+    tail block `n_blocks - 1`. When `gqa_aligned=True`, query heads sharing a KV head select
+    a single common active block set via shift-invariant group max scoring so KV block loads
+    stay coalesced across the GQA group.
+
+    Args:
+        q_rot: Scaled rotated queries of shape `[H_q, D]`.
+        mu_k_rot: Rotated quantized block key means of shape `[H_kv, n_blocks, D]`.
+        keep_frac: Fraction of blocks to retain in `(0, 1]` when `topk_blocks` is None
+            (e.g., `0.20` keeps ~20% of blocks -> ~80% skip).
+        topk_blocks: Explicit total block budget (including pinned sink and tail blocks).
+        gqa_aligned: Share one active block subset per KV head across its GQA query group.
+        pin_sink: Always retain block `0` (attention sink protection).
+        pin_tail: Always retain block `n_blocks - 1` (local tail protection).
+
+    Returns:
+        `(active_mask, scores)` where `active_mask` is `bool[H_q, n_blocks]` and `scores`
+        is `float64[H_q, n_blocks]` containing exact `<q_rot[hq], mu_k_rot[hkv, b]>`.
+    """
+    q_arr = np.asarray(q_rot, dtype=np.float64)
+    mu_arr = np.asarray(mu_k_rot, dtype=np.float64)
+    if q_arr.ndim != 2:
+        raise ValueError(f"Expected q_rot of shape [H_q, D], got {q_arr.shape}")
+    if mu_arr.ndim != 3:
+        raise ValueError(f"Expected mu_k_rot of shape [H_kv, n_blocks, D], got {mu_arr.shape}")
+    h_q, d_q = q_arr.shape
+    h_kv, n_blocks, d_mu = mu_arr.shape
+    if d_q != d_mu:
+        raise ValueError(f"Dimension mismatch: q_rot has D={d_q}, mu_k_rot has D={d_mu}")
+    if h_kv <= 0 or h_q % h_kv != 0:
+        raise ValueError(f"H_q={h_q} must be divisible by H_kv={h_kv}")
+
+    if n_blocks == 0:
+        return np.zeros((h_q, 0), dtype=np.bool_), np.zeros((h_q, 0), dtype=np.float64)
+
+    gqa_ratio = h_q // h_kv
+    scores = np.empty((h_q, n_blocks), dtype=np.float64)
+    for hq in range(h_q):
+        hkv = hq // gqa_ratio
+        scores[hq] = mu_arr[hkv] @ q_arr[hq]
+
+    pinned_set: set[int] = set()
+    if pin_sink and n_blocks >= 1:
+        pinned_set.add(0)
+    if pin_tail and n_blocks >= 2:
+        pinned_set.add(n_blocks - 1)
+    pinned = sorted(pinned_set)
+
+    if topk_blocks is not None:
+        tb = int(topk_blocks)
+        if tb <= 0:
+            raise ValueError(f"topk_blocks must be positive, got {topk_blocks}")
+        k_keep = min(n_blocks, max(len(pinned), tb))
+    else:
+        kf = float(keep_frac)
+        if not (0.0 < kf <= 1.0):
+            raise ValueError(f"keep_frac must be in (0, 1], got {keep_frac}")
+        k_keep = min(n_blocks, max(len(pinned), int(round(kf * float(n_blocks)))))
+
+    unpinned = [b for b in range(n_blocks) if b not in pinned_set]
+    need_extra = max(0, k_keep - len(pinned))
+
+    active_mask = np.zeros((h_q, n_blocks), dtype=np.bool_)
+    if need_extra >= len(unpinned):
+        active_mask[:, :] = True
+        return active_mask, scores
+
+    if gqa_aligned:
+        for hkv in range(h_kv):
+            h0, h1 = hkv * gqa_ratio, (hkv + 1) * gqa_ratio
+            grp = scores[h0:h1]
+            # Shift-invariant per-head centering matches softmax shift invariance
+            # while preserving sharp retrieval spikes in any single GQA head.
+            grp_centered = grp - np.mean(grp, axis=1, keepdims=True)
+            grp_score = np.max(grp_centered, axis=0)
+            ranked = sorted(unpinned, key=lambda b: (-float(grp_score[b]), b))
+            chosen = pinned + ranked[:need_extra]
+            active_mask[h0:h1, chosen] = True
+    else:
+        for hq in range(h_q):
+            sc = scores[hq]
+            ranked = sorted(unpinned, key=lambda b: (-float(sc[b]), b))
+            chosen = pinned + ranked[:need_extra]
+            active_mask[hq, chosen] = True
+
+    return active_mask, scores
 
 class MEBE8Codec:
     """Data-free full-rank MEB-E8-KV codec supporting arbitrary H_kv, H_q, and head_dim."""
@@ -1007,6 +1117,16 @@ class MEBE8Codec:
         mu = mu_i8.astype(np.float32) * sc_mu[..., None]
         return (res.reshape(hkv, nb, lb, dim) + mu[:, :, None, :]).reshape(hkv, seq_len, dim).astype(np.float32)
 
+    def _reconstruct_mu_k_rot(self, state: Mapping[str, Any]) -> np.ndarray:
+        """Reconstruct rotated block means `mu_K` directly from the existing v1.0 wire header (0 B extra)."""
+        if not self.config.use_block_mean:
+            return np.asarray(state["meb_c_q"], dtype=np.float32)
+        if "mu_k_q" in state and state["mu_k_q"] is not None:
+            return np.asarray(state["mu_k_q"], dtype=np.float32)
+        mu_i8 = state["mu_k_i8"]
+        sc_mu = state["sc_mu_k_f16"].astype(np.float32)
+        return (mu_i8.astype(np.float32) * sc_mu[..., None]).astype(np.float32)
+
     def decode(self, state: Mapping[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
         """Decompress state back into (K_hat, V_hat) of shape [H_kv, S, head_dim]."""
         k_rot = self._reconstruct_rot(state, "k")
@@ -1020,13 +1140,24 @@ class MEBE8Codec:
         *,
         gate: Optional[np.ndarray] = None,
         use_meb_gate: bool = True,
+        gate_mode: Optional[str] = None,
         eps_l1_target: Optional[float] = None,
         dense_fallback_frac: Optional[float] = None,
+        topk_keep_frac: Optional[float] = None,
+        topk_blocks: Optional[int] = None,
+        gqa_aligned: Optional[bool] = None,
         sm_scale: Optional[float] = None,
         tail_k: Optional[np.ndarray] = None,
         tail_v: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
-        """Certified MEB-sparse attention decode over compressed blocks + optional uncompressed tail."""
+        """Dual-mode MEB attention decode over compressed blocks + optional uncompressed tail.
+
+        Mode A (`gate_mode="certified"`): Theorem 1 certified Badoiu-Clarkson MEB pruning
+            (`||p_meb - p_dense||_1 <= eps_l1_target`) with automatic dense fallback.
+        Mode B (`gate_mode="meb_mean_topk"`): Zero-extra-byte budgeted Top-K selection
+            ranking blocks by `score = <q_rot, mu_K>` with sink block `0`, tail block
+            `n_blocks - 1`, and any uncompressed sliding tail pinned.
+        """
         Q_arr = np.asarray(Q, dtype=np.float32)
         if Q_arr.ndim != 2:
             raise ValueError(f"Expected Q of shape [H_q, D], got {Q_arr.shape}")
@@ -1043,8 +1174,14 @@ class MEBE8Codec:
         n_blocks = int(state["n_blocks"])
         half_d = self.d // 2
 
+        eff_mode = self.config.gate_mode if gate_mode is None else str(gate_mode)
+        if eff_mode not in ("certified", "meb_mean_topk"):
+            raise ValueError(f"Unsupported gate_mode={eff_mode!r}; expected 'certified' or 'meb_mean_topk'")
         eff_eps = self.config.eps_l1_target if eps_l1_target is None else float(eps_l1_target)
         eff_fb = self.config.dense_fallback_frac if dense_fallback_frac is None else float(dense_fallback_frac)
+        eff_keep_frac = self.config.topk_keep_frac if topk_keep_frac is None else float(topk_keep_frac)
+        eff_topk_blocks = self.config.topk_blocks if topk_blocks is None else int(topk_blocks)
+        eff_gqa_aligned = self.config.gqa_aligned if gqa_aligned is None else bool(gqa_aligned)
         eff_scale = (1.0 / math.sqrt(float(self.head_dim))) if sm_scale is None else float(sm_scale)
 
         has_tail = tail_k is not None and tail_v is not None and tail_k.shape[1] > 0
@@ -1057,6 +1194,19 @@ class MEBE8Codec:
         qjl_const = (math.sqrt(math.pi / 2.0) / float(self.d)) if has_qjl else 0.0
 
         q_rot_all = (self.rotate_k(Q_arr) * eff_scale).astype(np.float32)
+
+        topk_mask: Optional[np.ndarray] = None
+        if use_meb_gate and eff_mode == "meb_mean_topk":
+            mu_k_rot = self._reconstruct_mu_k_rot(state)
+            topk_mask, _ = select_meb_mean_topk_blocks(
+                q_rot_all,
+                mu_k_rot,
+                keep_frac=eff_keep_frac,
+                topk_blocks=eff_topk_blocks,
+                gqa_aligned=eff_gqa_aligned,
+                pin_sink=True,
+                pin_tail=True,
+            )
 
         logits_out = np.full((h_q, seq_tot), -1e9, dtype=np.float32)
         probs_out = np.zeros((h_q, seq_tot), dtype=np.float64)
@@ -1088,7 +1238,13 @@ class MEBE8Codec:
 
             s_tail = (tail_k_rot[hkv] @ qr).astype(np.float64) if has_tail else None
 
-            if (not use_meb_gate) or n_blocks <= 3 or eff_eps <= 0.0:
+            if not use_meb_gate:
+                active_blks = np.arange(n_blocks, dtype=np.int32)
+            elif eff_mode == "meb_mean_topk":
+                assert topk_mask is not None
+                active_blks = np.flatnonzero(topk_mask[hq]).astype(np.int32)
+                skipped_blocks += n_blocks - int(active_blks.size)
+            elif n_blocks <= 3 or eff_eps <= 0.0:
                 active_blks = np.arange(n_blocks, dtype=np.int32)
             else:
                 dot_c = (state["meb_c_q"][hkv] @ qr).astype(np.float64)
@@ -1229,7 +1385,7 @@ def certified_meb_attention(
     sm_scale: Optional[float] = None,
     **kwargs: Any,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
-    """Run certified Badoiu-Clarkson MEB attention on a compressed MEB-E8 state."""
+    """Run Mode-A certified Badoiu-Clarkson MEB attention on a compressed MEB-E8 state."""
     head_dim = int(state.get("head_dim", int(np.asarray(Q).shape[-1])))
     codec = _resolve_codec(config_or_codec, head_dim, kwargs)
     return codec.attend(
@@ -1237,8 +1393,37 @@ def certified_meb_attention(
         state,
         gate=gate,
         use_meb_gate=use_meb_gate,
+        gate_mode="certified",
         eps_l1_target=eps_l1_target,
         dense_fallback_frac=dense_fallback_frac,
+        sm_scale=sm_scale,
+    )
+
+
+def meb_mean_topk_attention(
+    Q: np.ndarray,
+    state: Mapping[str, Any],
+    config_or_codec: Optional[MEBE8Codec | MEBE8Config] = None,
+    *,
+    gate: Optional[np.ndarray] = None,
+    topk_keep_frac: float = 0.20,
+    topk_blocks: Optional[int] = None,
+    gqa_aligned: bool = True,
+    sm_scale: Optional[float] = None,
+    **kwargs: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
+    """Run Mode-B zero-extra-byte budgeted Top-K `MEB-Mean` attention (`score = q . mu_K`)."""
+    head_dim = int(state.get("head_dim", int(np.asarray(Q).shape[-1])))
+    codec = _resolve_codec(config_or_codec, head_dim, kwargs)
+    return codec.attend(
+        Q,
+        state,
+        gate=gate,
+        use_meb_gate=True,
+        gate_mode="meb_mean_topk",
+        topk_keep_frac=topk_keep_frac,
+        topk_blocks=topk_blocks,
+        gqa_aligned=gqa_aligned,
         sm_scale=sm_scale,
     )
 
@@ -1306,6 +1491,10 @@ class MEBE8KVCache:
         head_dim: Optional[int] = None,
         block_size: int = DEFAULT_BLOCK_SIZE,
         eps_l1_target: float = 1e-4,
+        gate_mode: str = "certified",
+        topk_keep_frac: float = 0.20,
+        topk_blocks: Optional[int] = None,
+        gqa_aligned: bool = True,
         k_scale_mode: str = "unbiased",
         use_block_mean: bool = True,
         seed: int = 155,
@@ -1317,6 +1506,10 @@ class MEBE8KVCache:
             "symmetric": bool(symmetric),
             "block_size": int(block_size),
             "eps_l1_target": float(eps_l1_target),
+            "gate_mode": str(gate_mode),
+            "topk_keep_frac": float(topk_keep_frac),
+            "topk_blocks": None if topk_blocks is None else int(topk_blocks),
+            "gqa_aligned": bool(gqa_aligned),
             "k_scale_mode": k_scale_mode,
             "use_block_mean": bool(use_block_mean),
             "seed": int(seed),
@@ -1446,11 +1639,15 @@ class MEBE8KVCache:
         *,
         gate: Optional[Any] = None,
         use_meb_gate: bool = True,
+        gate_mode: Optional[str] = None,
         eps_l1_target: Optional[float] = None,
         dense_fallback_frac: Optional[float] = None,
+        topk_keep_frac: Optional[float] = None,
+        topk_blocks: Optional[int] = None,
+        gqa_aligned: Optional[bool] = None,
         sm_scale: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
-        """Attend with Q [H_q, D] over compressed blocks (MEB-sparse) + exact sliding tail."""
+        """Attend with Q [H_q, D] over compressed blocks (Mode-A certified or Mode-B MEB-Mean Top-K) + exact sliding tail."""
         if self.seq_len == 0:
             raise RuntimeError("Cannot attend on an empty MEBE8KVCache")
         assert self.codec is not None
@@ -1463,8 +1660,12 @@ class MEBE8KVCache:
                 state,
                 gate=g_np,
                 use_meb_gate=use_meb_gate,
+                gate_mode=gate_mode,
                 eps_l1_target=eps_l1_target,
                 dense_fallback_frac=dense_fallback_frac,
+                topk_keep_frac=topk_keep_frac,
+                topk_blocks=topk_blocks,
+                gqa_aligned=gqa_aligned,
                 sm_scale=sm_scale,
                 tail_k=self._tail_k,
                 tail_v=self._tail_v,

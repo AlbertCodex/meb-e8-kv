@@ -22,6 +22,8 @@ from meb_e8_kv import (
     compress,
     decode_kv_block,
     encode_kv_block,
+    meb_mean_topk_attention,
+    select_meb_mean_topk_blocks,
 )
 from meb_e8_kv.codec import (
     TurboQuantKVCodec,
@@ -196,6 +198,213 @@ class TestCertifiedMEBAttention(unittest.TestCase):
         niah_acc = float(np.mean(np.argmax(p_meb[sharp_heads], axis=-1) == p_nd))
         self.assertEqual(niah_acc, 1.0)
         self.assertGreaterEqual(sqnr_db(o_dense, o_meb), 80.0)
+
+
+class TestModeBMEBMeanTopK(unittest.TestCase):
+    def test_zero_extra_header_bytes_and_exact_parity(self) -> None:
+        rng = np.random.default_rng(1101)
+        h_kv, h_q, d, lb = 4, 28, 128, 128
+        n_blocks = 32
+        seq_len = n_blocks * lb
+
+        cfg_a = MEBE8Config.from_tier("3.0b", head_dim=d, block_size=lb, gate_mode="certified", seed=1101)
+        cfg_b = MEBE8Config.from_tier("3.0b", head_dim=d, block_size=lb, gate_mode="meb_mean_topk", topk_keep_frac=0.20, seed=1101)
+
+        # Zero extra header bytes vs Mode A v1.0 wire header
+        self.assertEqual(cfg_a.block_meta_bytes_per_head(), cfg_b.block_meta_bytes_per_head())
+        self.assertEqual(cfg_a.meta_bytes_per_token(h_kv), cfg_b.meta_bytes_per_token(h_kv))
+        self.assertEqual(cfg_a.total_bytes_per_token(h_kv), cfg_b.total_bytes_per_token(h_kv))
+        self.assertEqual(cfg_a.all_in_bits_per_scalar(h_kv), cfg_b.all_in_bits_per_scalar(h_kv))
+
+        K = rng.standard_normal((h_kv, seq_len, d)).astype(np.float32) * 0.6
+        V = rng.standard_normal((h_kv, seq_len, d)).astype(np.float32) * 0.6
+        Q = rng.standard_normal((h_q, d)).astype(np.float32)
+
+        codec_a = MEBE8Codec(cfg_a)
+        codec_b = MEBE8Codec(cfg_b)
+        st_a = codec_a.compress(K, V, materialize_rot=True)
+        st_b_mat = codec_b.compress(K, V, materialize_rot=True)
+        st_b_wire = codec_b.compress(K, V, materialize_rot=False)
+
+        # Compressed state wire bytes and header arrays are bit-identical (0 extra bytes)
+        self.assertEqual(st_a["wire_bytes"], st_b_mat["wire_bytes"])
+        self.assertEqual(st_a["wire_bytes"], st_b_wire["wire_bytes"])
+        self.assertTrue(np.array_equal(st_a["mu_k_i8"], st_b_wire["mu_k_i8"]))
+        self.assertTrue(np.array_equal(st_a["sc_mu_k_f16"], st_b_wire["sc_mu_k_f16"]))
+        self.assertTrue(np.array_equal(st_a["meb_c_q"], st_b_wire["meb_c_q"]))
+        self.assertNotIn("mu_k_q", st_b_wire)
+
+        # keep_frac=1.0 must match dense attention bit-for-bit (both wire and materialized paths)
+        _, p_dn_mat, o_dn_mat, _ = codec_b.attend(Q, st_b_mat, use_meb_gate=False)
+        _, p_full_mat, o_full_mat, meta_full_mat = codec_b.attend(
+            Q, st_b_mat, use_meb_gate=True, gate_mode="meb_mean_topk", topk_keep_frac=1.0
+        )
+        self.assertEqual(meta_full_mat["blocks_skipped_pct"], 0.0)
+        self.assertEqual(float(np.max(np.abs(p_full_mat - p_dn_mat))), 0.0)
+        self.assertEqual(float(np.max(np.abs(o_full_mat - o_dn_mat))), 0.0)
+
+        _, p_dn_wire, o_dn_wire, _ = codec_b.attend(Q, st_b_wire, use_meb_gate=False)
+        _, p_full_wire, o_full_wire, meta_full_wire = codec_b.attend(
+            Q, st_b_wire, use_meb_gate=True, gate_mode="meb_mean_topk", topk_keep_frac=1.0
+        )
+        self.assertEqual(meta_full_wire["blocks_skipped_pct"], 0.0)
+        self.assertEqual(float(np.max(np.abs(p_full_wire - p_dn_wire))), 0.0)
+        self.assertEqual(float(np.max(np.abs(o_full_wire - o_dn_wire))), 0.0)
+
+        # Wire-reconstructed mu_K matches materialized mu_k_q bit-for-bit (0 extra bytes)
+        self.assertTrue(np.array_equal(codec_b._reconstruct_mu_k_rot(st_b_wire), st_b_mat["mu_k_q"]))
+
+        # Verify exact parity against manual reference over selected blocks for both gqa_aligned modes
+        eff_scale = 1.0 / math.sqrt(float(d))
+        q_rot = (codec_b.rotate_k(Q) * eff_scale).astype(np.float32)
+        mu_k_wire = st_b_wire["mu_k_i8"].astype(np.float32) * st_b_wire["sc_mu_k_f16"].astype(np.float32)[..., None]
+        k_hat_rot = st_b_mat["k_hat_rot"]
+        v_hat_rot = st_b_mat["v_hat_rot"]
+        gqa_ratio = h_q // h_kv
+
+        for gqa_aligned in (True, False):
+            for keep_frac in (0.20, 0.10):
+                mask_ref, scores_ref = select_meb_mean_topk_blocks(
+                    q_rot, mu_k_wire, keep_frac=keep_frac, gqa_aligned=gqa_aligned, pin_sink=True, pin_tail=True
+                )
+                l_wire, p_wire, o_wire, m_wire = codec_b.attend(
+                    Q,
+                    st_b_wire,
+                    use_meb_gate=True,
+                    gate_mode="meb_mean_topk",
+                    topk_keep_frac=keep_frac,
+                    gqa_aligned=gqa_aligned,
+                )
+                l_mat, p_mat, o_mat, m_mat = meb_mean_topk_attention(
+                    Q,
+                    st_b_mat,
+                    codec_b,
+                    topk_keep_frac=keep_frac,
+                    gqa_aligned=gqa_aligned,
+                )
+                # Materialized and wire-header-reconstructed paths select identical blocks and match within FP32 rounding
+                self.assertTrue(np.array_equal(l_wire > -1e8, l_mat > -1e8))
+                self.assertLessEqual(float(np.max(np.abs(p_wire - p_mat))), 1e-6)
+                self.assertLessEqual(float(np.max(np.abs(o_wire - o_mat))), 1e-5)
+                self.assertEqual(m_wire["blocks_skipped_pct"], m_mat["blocks_skipped_pct"])
+                self.assertEqual(m_wire["dense_fallback_heads_pct"], 0.0)
+
+                # Manual exact attention over mask_ref must match bit-for-bit on st_b_mat
+                o_rot_ref = np.empty((h_q, d), dtype=np.float64)
+                for hq in range(h_q):
+                    hkv = hq // gqa_ratio
+                    # Confirm exact score = q_rot . mu_K
+                    self.assertLess(
+                        float(np.max(np.abs(scores_ref[hq] - (mu_k_wire[hkv].astype(np.float64) @ q_rot[hq].astype(np.float64))))),
+                        1e-12,
+                    )
+                    act_blks = np.flatnonzero(mask_ref[hq])
+                    act_toks = np.concatenate([np.arange(b * lb, (b + 1) * lb) for b in act_blks])
+                    sc = (k_hat_rot[hkv, act_toks] @ q_rot[hq]).astype(np.float32)
+                    p_sel = softmax_f64(sc, axis=-1)
+                    self.assertLess(float(np.max(np.abs(p_mat[hq, act_toks] - p_sel))), 1e-12)
+                    o_rot_ref[hq] = p_sel @ v_hat_rot[hkv, act_toks].astype(np.float64)
+                o_ref = codec_b.irotate_v(o_rot_ref)
+                self.assertLessEqual(float(np.max(np.abs(o_mat - o_ref))), 1e-6)
+                self.assertGreaterEqual(cosine_sim(o_mat, o_ref), 0.9999999)
+
+        # Verify exact 16K block-count skip ratios (128 blocks -> 79.7% / 89.8% / 95.3%)
+        q128 = rng.standard_normal((h_q, d)).astype(np.float32)
+        mu128 = rng.standard_normal((h_kv, 128, d)).astype(np.float32)
+        for keep_frac, exp_kept in ((0.20, 26), (0.10, 13), (0.05, 6)):
+            m128, _ = select_meb_mean_topk_blocks(q128, mu128, keep_frac=keep_frac, gqa_aligned=True)
+            self.assertTrue(np.all(np.sum(m128, axis=1) == exp_kept))
+
+    def test_sink_tail_protection_and_gqa_alignment(self) -> None:
+        rng = np.random.default_rng(1102)
+        h_kv, h_q, d, lb = 4, 28, 128, 128
+        gqa_ratio = h_q // h_kv
+        n_blocks = 16
+        seq_blk = n_blocks * lb
+        tail_extra = 37
+
+        # Construct adversarial sink (block 0) and tail (block n_blocks-1) with strongly negative q . mu_K
+        q_dir = rng.standard_normal(d).astype(np.float32)
+        q_dir /= max(float(np.linalg.norm(q_dir)), 1e-6)
+        K = rng.standard_normal((h_kv, seq_blk + tail_extra, d)).astype(np.float32) * 0.15
+        V = rng.standard_normal((h_kv, seq_blk + tail_extra, d)).astype(np.float32) * 0.5
+        # Make block 0 and block n_blocks-1 anti-aligned with q_dir (worst possible scores)
+        K[:, 0:lb, :] -= 8.0 * q_dir[None, None, :]
+        K[:, (n_blocks - 1) * lb : seq_blk, :] -= 8.0 * q_dir[None, None, :]
+        # Plant a strong retrieval target block at interior block 7 for KV head 1
+        target_blk = 7
+        K[1, target_blk * lb : (target_blk + 1) * lb, :] += 10.0 * q_dir[None, :]
+
+        # Build queries: inside KV head 1's GQA group (heads 7..13), head 7 queries q_dir sharply,
+        # while heads 8..13 point to a distinct orthogonal direction on block 3.
+        q_alt = rng.standard_normal(d).astype(np.float32)
+        q_alt -= np.dot(q_alt, q_dir) * q_dir
+        q_alt /= max(float(np.linalg.norm(q_alt)), 1e-6)
+        K[1, 3 * lb : 4 * lb, :] += 6.0 * q_alt[None, :]
+
+        Q = rng.standard_normal((h_q, d)).astype(np.float32) * 0.2
+        Q[0:gqa_ratio] = q_dir[None, :] * 4.0
+        Q[gqa_ratio] = q_dir * 5.0  # single sharp retrieval head inside KV head 1
+        Q[gqa_ratio + 1 : 2 * gqa_ratio] = q_alt[None, :] * 2.5
+
+        # Stream into MEBE8KVCache with 16 compressed blocks + 37 exact sliding tail tokens
+        cache = MEBE8KVCache(
+            bits=2.0,
+            symmetric=True,
+            head_dim=d,
+            block_size=lb,
+            gate_mode="meb_mean_topk",
+            topk_blocks=3,
+            gqa_aligned=True,
+            seed=1102,
+        )
+        cache.append(K, V)
+        self.assertEqual(cache.num_compressed_blocks, n_blocks)
+        self.assertEqual(cache.tail_len, tail_extra)
+
+        logits_gqa, probs_gqa, out_gqa, meta_gqa = cache.attend(Q, gate_mode="meb_mean_topk", topk_blocks=3, gqa_aligned=True)
+        self.assertAlmostEqual(meta_gqa["blocks_skipped_pct"], 100.0 * (n_blocks - 3) / n_blocks, places=6)
+
+        # Verify sink block 0, last compressed block n_blocks-1, AND all 37 tail tokens are NEVER masked out
+        for hq in range(h_q):
+            self.assertTrue(np.all(logits_gqa[hq, 0:lb] > -1e8), f"Sink block 0 masked for head {hq}")
+            self.assertTrue(np.all(logits_gqa[hq, (n_blocks - 1) * lb : seq_blk] > -1e8), f"Tail block masked for head {hq}")
+            self.assertTrue(np.all(logits_gqa[hq, seq_blk:] > -1e8), f"Sliding tail masked for head {hq}")
+            self.assertAlmostEqual(float(np.sum(probs_gqa[hq])), 1.0, places=9)
+
+        # Verify GQA alignment: every query head sharing a KV head has the EXACT same active token mask
+        active_tok_mask = logits_gqa[:, :seq_blk] > -1e8
+        for hkv in range(h_kv):
+            grp_mask = active_tok_mask[hkv * gqa_ratio : (hkv + 1) * gqa_ratio]
+            for j in range(1, gqa_ratio):
+                self.assertTrue(np.array_equal(grp_mask[0], grp_mask[j]), f"GQA mask diverged in KV head {hkv}")
+
+        # Verify single retrieval head's target block (block 7) survived inside KV head 1's GQA group
+        self.assertTrue(
+            np.all(logits_gqa[gqa_ratio, target_blk * lb : (target_blk + 1) * lb] > -1e8),
+            "Single-head retrieval block should be preserved by shift-invariant GQA max aggregation",
+        )
+
+        # Verify gqa_aligned=False allows distinct per-head active subsets in the same GQA group
+        logits_ind, _, _, _ = cache.attend(Q, gate_mode="meb_mean_topk", topk_blocks=3, gqa_aligned=False)
+        self.assertTrue(np.all(logits_ind[gqa_ratio, target_blk * lb : (target_blk + 1) * lb] > -1e8))
+        self.assertTrue(np.all(logits_ind[gqa_ratio + 1, 3 * lb : 4 * lb] > -1e8))
+        self.assertFalse(
+            np.array_equal(logits_ind[gqa_ratio, :seq_blk] > -1e8, logits_ind[gqa_ratio + 1, :seq_blk] > -1e8)
+        )
+
+        # Top-level API and HuggingFace DynamicCache Mode-B integration
+        top_cache = compress(K, V, bits=2.0, symmetric=True, block_size=lb, seed=1102)
+        out_api, stats_api = attention_decode(Q, top_cache, gate_mode="meb_mean_topk", topk_blocks=3, gqa_aligned=True)
+        self.assertEqual(stats_api["gate_mode"], "meb_mean_topk")
+        self.assertAlmostEqual(stats_api["blocks_skipped_pct"], round(100.0 * (n_blocks - 3) / n_blocks, 2), places=2)
+        self.assertLessEqual(float(np.max(np.abs(out_api - out_gqa))), 1e-6)
+
+        hf_cache = MEBE8DynamicCache(bits=2.0, symmetric=True, gate_mode="meb_mean_topk", topk_blocks=3, gqa_aligned=True, seed=1102)
+        hf_cache.update(K[None], V[None], layer_idx=0)
+        out_hf, meta_hf = hf_cache.attend(Q[None, :, None, :], layer_idx=0)
+        self.assertEqual(out_hf.shape, (1, h_q, 1, d))
+        self.assertAlmostEqual(meta_hf["blocks_skipped_pct"], 100.0 * (n_blocks - 3) / n_blocks, places=6)
 
 
 class TestStandaloneAndHFCache(unittest.TestCase):

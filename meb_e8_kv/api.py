@@ -338,24 +338,35 @@ def attention_decode(
     eps_l1: float = 1e-4,
     gate: Optional[Any] = None,
     use_meb_gate: bool = True,
+    gate_mode: str = "certified",
+    topk_keep_frac: float = 0.20,
+    topk_blocks: Optional[int] = None,
+    gqa_aligned: bool = True,
     sm_scale: Optional[float] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Run certified MEB-sparse attention decode against a `CompressedKVCache`.
+    """Run Dual-Mode MEB-sparse attention decode against a `CompressedKVCache`.
 
     Args:
         q: Query tensor/array of shape `[H_q, D]`, `[B, H_q, D]`, or `[B, H_q, 1, D]`.
         cache: Cache handle returned by `compress(k, v, ...)`.
-        eps_l1: Certified softmax L1 upper bound (`||p_meb - p_dense||_1 <= eps_l1`).
+        eps_l1: Mode-A certified softmax L1 upper bound (`||p_meb - p_dense||_1 <= eps_l1`).
             Pass `<= 0` or `use_meb_gate=False` to force exact dense E8 decoding.
         gate: Optional post-attention sigmoid gate matching `q` shape.
-        use_meb_gate: Enable Badoiu-Clarkson MEB block skipping (default `True`).
+        use_meb_gate: Enable MEB block skipping (default `True`).
+        gate_mode: `"certified"` (Mode A, Theorem 1) or `"meb_mean_topk"` (Mode B,
+            zero-extra-byte budgeted Top-K scoring `q . mu_K` with sink and tail pinned).
+        topk_keep_frac: Fraction of compressed blocks kept in Mode B (default `0.20` -> `80%` skip).
+        topk_blocks: Optional explicit block count kept in Mode B (overrides `topk_keep_frac`).
+        gqa_aligned: Share one active block subset per KV head across its GQA group in Mode B.
         sm_scale: Attention logit scale (default `1 / sqrt(head_dim)`).
 
     Returns:
         `(out, stats)` where `out` matches `q`'s shape, dtype, and device, and `stats`
-        reports `backend`, `blocks_skipped_pct`, `dense_fallback_heads_pct`, `eps_l1`,
-        `seq_len`, and `compression_ratio`.
+        reports `backend`, `gate_mode`, `blocks_skipped_pct`, `dense_fallback_heads_pct`,
+        `eps_l1`, `seq_len`, and `compression_ratio`.
     """
+    if gate_mode not in ("certified", "meb_mean_topk"):
+        raise ValueError(f"Unsupported gate_mode={gate_mode!r}; expected 'certified' or 'meb_mean_topk'")
     is_torch = _is_torch_tensor(q)
     if is_torch:  # pragma: no cover
         import torch
@@ -407,8 +418,14 @@ def attention_decode(
     eff_eps = float(eps_l1) if use_meb_gate else -1.0
     eff_scale = (1.0 / math.sqrt(float(cache.head_dim))) if sm_scale is None else float(sm_scale)
 
-    # Fast compiled CUDA dispatch path
-    if cache._cuda_state is not None and B == 1 and h_q == H_Q and d_q == D_HEAD:  # pragma: no cover
+    # Fast compiled CUDA dispatch path (Mode-A certified or dense)
+    if (
+        cache._cuda_state is not None
+        and gate_mode == "certified"
+        and B == 1
+        and h_q == H_Q
+        and d_q == D_HEAD
+    ):  # pragma: no cover
         import torch
 
         st = cache._cuda_state
@@ -453,6 +470,7 @@ def attention_decode(
         out_final = out_t.to(device=q_meta.device, dtype=q_meta.dtype) if is_torch else out_t.cpu().numpy().astype(q_meta.dtype, copy=False)
         stats: Dict[str, Any] = {
             "backend": "cuda",
+            "gate_mode": gate_mode,
             "blocks_skipped_pct": round(skip_pct, 2),
             "dense_fallback_heads_pct": round(fb_pct, 2),
             "eps_l1": float(eps_l1) if use_meb_gate else 0.0,
@@ -461,17 +479,22 @@ def attention_decode(
         }
         return out_final, stats
 
-    # Exact CPU / general-geometry path (arbitrary B, H_q, H_kv, D, S)
+    # Exact CPU / general-geometry path (arbitrary B, H_q, H_kv, D, S, Mode A or Mode B)
+    cpu_use_gate = bool(use_meb_gate and (gate_mode == "meb_mean_topk" or eps_l1 > 0.0))
     if cache._cuda_state is not None:
-        # Handle CUDA cache queried with non-16 H_q via exact CPU codec fallback
+        # Handle CUDA cache queried with non-16 H_q or Mode-B via exact CPU codec fallback
         pk = cache._cuda_state["packed"]
         codec = pk["codec"]
         _, _, o_b, m_b = codec.attend(
             q_3d[0],
             pk["codec_state"],
             gate=None if g_3d is None else g_3d[0],
-            use_meb_gate=(use_meb_gate and eps_l1 > 0.0),
+            use_meb_gate=cpu_use_gate,
+            gate_mode=gate_mode,
             eps_l1_target=max(float(eps_l1), 0.0),
+            topk_keep_frac=float(topk_keep_frac),
+            topk_blocks=topk_blocks,
+            gqa_aligned=bool(gqa_aligned),
             sm_scale=eff_scale,
         )
         outs = [o_b]
@@ -485,8 +508,12 @@ def attention_decode(
             _, _, o_b, m_b = c.attend(
                 q_3d[b],
                 gate=None if g_3d is None else g_3d[b],
-                use_meb_gate=(use_meb_gate and eps_l1 > 0.0),
+                use_meb_gate=cpu_use_gate,
+                gate_mode=gate_mode,
                 eps_l1_target=max(float(eps_l1), 0.0),
+                topk_keep_frac=float(topk_keep_frac),
+                topk_blocks=topk_blocks,
+                gqa_aligned=bool(gqa_aligned),
                 sm_scale=eff_scale,
             )
             outs.append(o_b)
@@ -501,9 +528,10 @@ def attention_decode(
 
     stats = {
         "backend": "cpu",
+        "gate_mode": gate_mode,
         "blocks_skipped_pct": round(float(np.mean(skip_vals)) if skip_vals else 0.0, 2),
         "dense_fallback_heads_pct": round(float(np.mean(fb_vals)) if fb_vals else 0.0, 2),
-        "eps_l1": float(eps_l1) if use_meb_gate else 0.0,
+        "eps_l1": float(eps_l1) if (use_meb_gate and gate_mode == "certified") else 0.0,
         "seq_len": cache.seq_len,
         "compression_ratio": round(cache.compression_ratio(), 3),
     }

@@ -1,4 +1,4 @@
-// MEB-E8-KV — Unified Dual-Arch CUDA Header (sm_75 Tesla T4 + sm_80/89 L4/4090 + sm_90 H100/H200)
+// MEB-E8-KV: Unified Dual-Arch CUDA Header (sm_75 Tesla T4 + sm_80/89 L4/4090 + sm_90 H100/H200)
 // Guarantees:
 //   1. Exact 0-bit-error IEEE-754 RTNE FP32 <-> BF16 conversion on sm_75 (hardware on sm_80+)
 //   2. Zero-shuffle 32-lane register bijection for INT8 Tensor Core MMA:

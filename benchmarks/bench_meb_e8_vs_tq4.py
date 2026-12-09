@@ -186,7 +186,7 @@ def _measure_gpu_copy_gbps(device: Any) -> float:
 
 
 # =============================================================================
-# STAGE 1: QUALITY PARETO (PURE NUMPY — IDENTICAL ON CPU & GPU)
+# STAGE 1: QUALITY PARETO (PURE NUMPY, IDENTICAL ON CPU & GPU)
 # =============================================================================
 
 def run_stage1_pareto(*, quick: bool, seed: int) -> Dict[str, Any]:
@@ -205,7 +205,7 @@ def run_stage1_pareto(*, quick: bool, seed: int) -> Dict[str, Any]:
 
 def format_stage1_markdown(res: Mapping[str, Any]) -> str:
     lines = [
-        f"### Stage 1 — Quality Pareto vs TurboQuant-3b/4b (`S={res['seq_len']}`, `Q={res['n_queries']}x{H_Q}H`, `{res['elapsed_sec']:.2f}s`)",
+        f"### Stage 1: Quality Pareto vs TurboQuant-3b/4b (`S={res['seq_len']}`, `Q={res['n_queries']}x{H_Q}H`, `{res['elapsed_sec']:.2f}s`)",
         "",
         "| Codec | All-In `b/elem` | 1M KV (10L) | SQNR (dB) | `dB/bit` | Cosine | Softmax L1 | NIAH Top-1 | MEB Max L1 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -478,7 +478,7 @@ def run_stage2_parity_cuda(runner: MEBE8CudaRunner, *, seed: int) -> Dict[str, A
 def format_stage2_markdown(res: Mapping[str, Any]) -> str:
     tag = "Real Compiled CUDA" if res["mode"] == "cuda" else "CPU Wire-Mirror + Static C-ABI Audit"
     lines = [
-        f"### Stage 2 — Numerical Parity Gate ({tag})",
+        f"### Stage 2: Numerical Parity Gate ({tag})",
         "",
         "| Codec | Dense Cos | Dense MaxErr | MEB Cos | Max Softmax L1 | Skip % | NIAH | Status |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
@@ -765,7 +765,7 @@ def format_stage3_cuda_markdown(res: Mapping[str, Any], gpu_name: str, arch: str
     m20s = res["meb_e8"]["meb_e8_2p0b_sym"]
 
     lines = [
-        f"### Stage 3 — 10-Layer CUDA Decode Latency (`{gpu_name}`, `{arch}`, measured `{res['gpu_bw_gbps']:.1f} GB/s` copy floor, `B=1`)",
+        f"### Stage 3: 10-Layer CUDA Decode Latency (`{gpu_name}`, `{arch}`, measured `{res['gpu_bw_gbps']:.1f} GB/s` copy floor, `B=1`)",
         "",
         "| Context | TQ4 Dense (ms / GB/s) | TQ3 Dense (ms / GB/s) | TQ4 HBM Floor | MEB-E8-1.5b Sparse | MEB-E8-2.0b Sparse | MEB-E8-2.0b-Sym Sparse | 2.0b vs TQ4 | 2.0b vs TQ3 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -802,7 +802,7 @@ def format_stage3_cuda_markdown(res: Mapping[str, Any], gpu_name: str, arch: str
 
 def format_stage3_cpu_vram_markdown(contexts: Sequence[Tuple[str, int]]) -> str:
     lines = [
-        "### Stage 3 — Exact Wire VRAM Footprint (CPU Smoke Mode — No CUDA GPU Detected)",
+        "### Stage 3: Exact Wire VRAM Footprint (CPU Smoke Mode, No CUDA GPU Detected)",
         "",
         "Run this script on any NVIDIA GPU with `torch` and `nvcc` (Colab T4, Kaggle T4, RTX 4060, L4, A100, H100) to measure live CUDA latency.",
         "",
